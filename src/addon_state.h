@@ -15,7 +15,7 @@ struct AddonState {
 
     // Set once by the env cleanup hook. Workers check it as a fast-exit
     // signal; `LlamaModel::AbortCallback` also reads it so an in-flight
-    // `llama_decode` returns promptly during shutdown instead of decoding
+    // `llama_process` returns promptly during shutdown instead of decoding
     // to the next token boundary.
     std::atomic<bool> shutting_down{false};
 

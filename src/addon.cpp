@@ -100,14 +100,17 @@ static Napi::Object InitModule(Napi::Env env, Napi::Object exports) {
 
     // On env teardown, signal in-flight workers to exit promptly, wait briefly
     // for them to drain off the libuv pool, then free the llama backend. Without
-    // this, llama_backend_free() can race a worker mid-llama_decode (UAF).
+    // this, llama_backend_free() can race a worker mid-llama_process (UAF).
     napi_add_env_cleanup_hook(env,
         [](void * data) {
             auto * s = static_cast<AddonState *>(data);
             s->shutting_down.store(true, std::memory_order_release);
             // Workers in their main loops poll this flag (via abort_callback for
-            // llama_decode); give them up to 5s to unwind before freeing.
+            // llama_process); give them up to 5s to unwind before freeing.
             s->wait_for_drain(std::chrono::milliseconds(5000));
+            // Free this env's models that JS never disposed, before the
+            // backend goes away (finalizers only run after this hook).
+            LlamaModel::ReleaseAllForShutdown(s);
             llama_backend_free();
         },
         state);

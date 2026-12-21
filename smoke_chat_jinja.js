@@ -98,6 +98,7 @@ const WEATHER_TOOL = {
             grammarTriggerPatterns: withTools.grammarTriggerPatterns,
             grammarTriggerTokens:   withTools.grammarTriggerTokens,
             preservedTokens:        withTools.preservedTokens,
+            grammarPrefill:         withTools.generationPrompt,  // eager template grammars start with it
             stop: withTools.additionalStops ?? [],
             resetContext: true,
         })) {

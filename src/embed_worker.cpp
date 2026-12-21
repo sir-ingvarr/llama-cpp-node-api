@@ -1,4 +1,5 @@
 #include "embed_worker.h"
+#include "batch_util.h"
 #include "addon_state.h"
 #include "llama_model.h"
 
@@ -64,25 +65,19 @@ void EmbedWorker::Execute() {
         return;
     }
 
-    // Build a single-sequence batch covering the whole prompt. The pooled
-    // embedding API does not require per-token logits; for POOLING_TYPE_NONE
-    // we ask for logits on the last token so its embedding is retrievable.
-    using BatchPtr = std::unique_ptr<llama_batch, void(*)(llama_batch *)>;
-    BatchPtr batch{
-        new llama_batch(llama_batch_init((int32_t) tokens.size(), 0, 1)),
-        [](llama_batch * b) { llama_batch_free(*b); delete b; }
-    };
-    for (size_t i = 0; i < tokens.size(); ++i) {
-        batch->token[i]    = tokens[i];
-        batch->pos[i]      = (llama_pos) i;
-        batch->n_seq_id[i] = 1;
-        batch->seq_id[i][0] = 0;
-        batch->logits[i]   = (i == tokens.size() - 1);
+    // Single-sequence batch covering the whole input, positions from 0 (the
+    // KV was just reset). Pooled embeddings don't need per-token outputs;
+    // for POOLING_TYPE_NONE the last token's output carries the embedding.
+    BatchExtPtr batch = make_batch_ext(ctx);
+    std::string batch_err;
+    if (!batch_ext_set_tokens(batch.get(), tokens.data(), (int32_t) tokens.size(),
+                              /*pos_0=*/0, batch_err)) {
+        SetError(batch_err);
+        return;
     }
-    batch->n_tokens = (int32_t) tokens.size();
 
-    if (llama_decode(ctx, *batch) != 0) {
-        SetError("llama_decode failed in embedding mode");
+    if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        SetError("llama_process failed in embedding mode");
         return;
     }
 
@@ -91,7 +86,7 @@ void EmbedWorker::Execute() {
 
     const float * emb = nullptr;
     if (pooling == LLAMA_POOLING_TYPE_NONE) {
-        emb = llama_get_embeddings_ith(ctx, batch->n_tokens - 1);
+        emb = llama_get_embeddings_ith(ctx, (int32_t) tokens.size() - 1);
     } else {
         emb = llama_get_embeddings_seq(ctx, /*seq_id=*/0);
     }

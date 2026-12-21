@@ -5,18 +5,33 @@
 #include <unordered_map>
 
 QuantizeWorker::QuantizeWorker(
-    Napi::Function &                done_cb,
-    std::string                     input_path,
-    std::string                     output_path,
-    llama_model_quantize_params     params
+    Napi::Function &                   done_cb,
+    std::string                        input_path,
+    std::string                        output_path,
+    llama_model_quantize_params        params,
+    std::shared_ptr<std::atomic<bool>> cancel
 )
     : Napi::AsyncWorker(done_cb.Env()),
       input_path_(std::move(input_path)),
       output_path_(std::move(output_path)),
-      params_(params)
+      params_(params),
+      cancel_(std::move(cancel))
 {
     done_cb_ = Napi::Persistent(done_cb);
     state_   = done_cb.Env().GetInstanceData<AddonState>();
+    params_.abort_callback      = &QuantizeWorker::AbortCallback;
+    params_.abort_callback_data = this;
+}
+
+// Called by llama_model_quantize on the worker thread between tensors.
+bool QuantizeWorker::AbortCallback(void * data) {
+    auto * self = static_cast<QuantizeWorker *>(data);
+    if (self->cancel_->load(std::memory_order_relaxed) ||
+        self->state_->shutting_down.load(std::memory_order_acquire)) {
+        self->interrupted_ = true;
+        return true;
+    }
+    return false;
 }
 
 void QuantizeWorker::Execute() {
@@ -25,10 +40,18 @@ void QuantizeWorker::Execute() {
         SetError("env is shutting down");
         return;
     }
+    if (cancel_->load(std::memory_order_relaxed)) {
+        SetError("quantize aborted");
+        return;
+    }
     const uint32_t ret =
         llama_model_quantize(input_path_.c_str(), output_path_.c_str(), &params_);
     if (ret != 0) {
-        SetError("llama_model_quantize failed (code " + std::to_string(ret) + ")");
+        if (interrupted_) {
+            SetError("quantize interrupted");
+        } else {
+            SetError("llama_model_quantize failed (code " + std::to_string(ret) + ")");
+        }
     }
 }
 
@@ -89,11 +112,15 @@ static const std::unordered_map<std::string, llama_ftype> & ftype_map() {
         {"NVFP4",     LLAMA_FTYPE_MOSTLY_NVFP4},
         {"Q1_0",      LLAMA_FTYPE_MOSTLY_Q1_0},
         {"Q2_0",      LLAMA_FTYPE_MOSTLY_Q2_0},
+        {"PTQ1_0",    LLAMA_FTYPE_MOSTLY_PTQ1_0},
     };
     return m;
 }
 
-// quantize(inputPath, outputPath, opts, done)
+// quantize(inputPath, outputPath, opts, done) → cancel()
+// The returned function flips the worker's cancel flag; llama.cpp stops at
+// the next tensor boundary and `done` receives "quantize interrupted" (or
+// "quantize aborted" if it was cancelled before llama.cpp started writing).
 static Napi::Value Quantize(const Napi::CallbackInfo & info) {
     Napi::Env env = info.Env();
 
@@ -159,10 +186,14 @@ static Napi::Value Quantize(const Napi::CallbackInfo & info) {
         params.dry_run = opts.Get("dryRun").As<Napi::Boolean>().Value();
     }
 
-    auto * worker = new QuantizeWorker(done, std::move(input), std::move(output), params);
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    auto * worker = new QuantizeWorker(done, std::move(input), std::move(output), params, cancel);
     worker->Queue();
 
-    return env.Undefined();
+    return Napi::Function::New(env, [cancel](const Napi::CallbackInfo & ci) {
+        cancel->store(true, std::memory_order_relaxed);
+        return ci.Env().Undefined();
+    }, "cancelQuantize");
 }
 
 // quantizeFtypes() → string[] — names accepted by quantize().

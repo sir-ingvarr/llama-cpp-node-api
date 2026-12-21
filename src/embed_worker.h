@@ -7,11 +7,10 @@
 class LlamaModel;
 struct AddonState;
 
-// EmbedWorker runs llama_decode in embedding mode on a libuv worker thread
+// EmbedWorker runs llama_process in embedding mode on a libuv worker thread
 // and copies out the pooled (or last-token) embedding for the input string.
-// Acquires `LlamaModel::ctx_mutex_` so it serialises with any concurrent
-// generate() — but a model in embedding mode rejects generate() anyway, so
-// in practice the contention is just with other concurrent embed() calls.
+// Acquires `LlamaModel::ctx_mutex_`, so it serialises with concurrent
+// embed() and generate() calls on the same model.
 class EmbedWorker : public Napi::AsyncWorker {
 public:
     EmbedWorker(Napi::Function & done_cb,

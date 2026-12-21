@@ -6,9 +6,10 @@ export interface LlamaModelOptions {
     /**
      * Open the model in embedding mode. `model.embed()` becomes available
      * (and is required for embedding-only models like nomic-embed, bge, etc.).
-     * `model.generate()` still works on the same context — every decode
-     * populates the embedding buffer as a side effect — so a generative
-     * model can do both. For embedding-only encoders, only embed() makes sense.
+     * A generative model can still `generate()` on the same context: with a
+     * pooling type other than `'none'` llama.cpp skips the LM head, so the
+     * wrapper switches embeddings off for the duration of each generation.
+     * For embedding-only encoders, only embed() makes sense.
      */
     embeddings?: boolean;
     /**
@@ -153,7 +154,8 @@ export interface GenerateOptions {
     dryPenaltyLastN?: number;
     /**
      * Strings that reset DRY sequence matching (so e.g. chat-turn structure
-     * isn't penalized). Default: `['\n', ':', '"', '*']`.
+     * isn't penalized). Default: `['\n', ':', '"', '*']`. At most 64 distinct
+     * breakers are used; llama.cpp ignores the rest with a warning.
      */
     drySequenceBreakers?: string[];
     /**
@@ -209,8 +211,9 @@ export interface GenerateOptions {
      */
     grammar?: string;
     /**
-     * Path to a .gbnf grammar file. The file is read synchronously before
-     * generation starts and its contents are passed as `grammar`.
+     * Path to a .gbnf grammar file. The file is read asynchronously before
+     * generation starts and its contents are passed as `grammar`. A grammar
+     * that fails to parse rejects with `failed to parse grammar`.
      */
     grammarFile?: string;
     /**
@@ -243,6 +246,17 @@ export interface GenerateOptions {
      * matches on specific vocab tokens instead of string patterns.
      */
     grammarTriggerTokens?: number[];
+    /**
+     * Text already at the end of the prompt that an eager (non-lazy) grammar
+     * must consume before sampling starts. Chat-template grammars from
+     * `applyChatTemplateJinja()` begin with the assistant header, so when you
+     * forward `rendered.grammar` to `generate()` yourself, pass
+     * `rendered.generationPrompt` here; without it the model is forced to
+     * repeat the header. `chat()` does this automatically. Ignored for lazy
+     * grammars; leave unset for your own grammars. Generation fails with an
+     * error if the grammar rejects the prefill.
+     */
+    grammarPrefill?: string;
     /**
      * Special tokens that must be preserved as atomic units during sampling
      * (e.g. `<tool_call>`, `<|channel|>`). Forwarded by `chat()` from the
@@ -313,9 +327,10 @@ export interface ApplyChatTemplateJinjaOptions {
     /** Enable `<think>`-style reasoning blocks when the template supports it. Default: true. */
     enableThinking?: boolean;
     /**
-     * Raw GBNF grammar, used when `tools` and `jsonSchema` are both absent.
-     * When tools or jsonSchema are present, this field is ignored by
-     * libcommon (it replaces it with the auto-generated tool/schema grammar).
+     * Has no effect on the result: the Jinja path only returns grammars it
+     * generates itself (for `tools` / `jsonSchema`), and combining this with
+     * `tools` throws `Cannot specify grammar with tools`. To constrain output
+     * with your own GBNF, pass it to `generate({ grammar })` directly.
      */
     grammar?: string;
     /** JSON schema (object or JSON string) to constrain free-form output. */
@@ -343,7 +358,13 @@ export interface ParsedToolCall {
 }
 
 export interface ParsedChatMessage {
+    /** The answer, without the thinking block and without tool-call markup. */
     content: string;
+    /**
+     * Text of the model's thinking block (`<think>…</think>`, Gemma's
+     * `<|channel>thought…<channel|>`), without the tags. `''` when the
+     * template has no thinking block or the model didn't think.
+     */
     reasoningContent: string;
     toolCalls: ParsedToolCall[];
     /** Present only on tool-result messages. */
@@ -357,11 +378,14 @@ export interface ParseChatResponseOptions {
      * 'Content-only', 'peg-simple', 'peg-native', 'peg-gemma4', or 'legacy'.
      */
     format: string;
-    /** Opaque PEG parser blob from `ChatTemplateJinjaResult.parser`. */
+    /** Opaque parser handle from `ChatTemplateJinjaResult.parser`. */
     parser?: string;
     /** Pass through `ChatTemplateJinjaResult.generationPrompt` when available. */
     generationPrompt?: string;
-    /** Enable tool-call extraction. Default: true. */
+    /**
+     * Accepted and ignored: llama.cpp always parses tool calls when the
+     * format has them.
+     */
     parseToolCalls?: boolean;
     /**
      * Set true when `text` is a streaming partial; the parser will attempt
@@ -370,7 +394,7 @@ export interface ParseChatResponseOptions {
     isPartial?: boolean;
 }
 
-export interface ChatOptions extends Omit<GenerateOptions, 'grammar' | 'grammarTriggerPatterns' | 'grammarTriggerTokens' | 'preservedTokens'> {
+export interface ChatOptions extends Omit<GenerateOptions, 'grammar' | 'grammarTriggerPatterns' | 'grammarTriggerTokens' | 'grammarPrefill' | 'preservedTokens'> {
     /**
      * OAI-style chat messages. `unknown[]` is permitted because tool/result
      * messages and multipart content carry per-format fields not modelled
@@ -396,7 +420,9 @@ export interface ChatOptions extends Omit<GenerateOptions, 'grammar' | 'grammarT
 }
 
 export interface ChatResult {
+    /** The answer, without the thinking block and without tool-call markup. */
     content: string;
+    /** Text of the model's thinking block, without the tags; `''` if none. */
     reasoningContent: string;
     toolCalls: ParsedToolCall[];
     format: string;
@@ -415,9 +441,10 @@ export interface ChatTemplateJinjaResult {
      */
     format: string;
     /**
-     * Opaque serialised PEG parser arena (from `common_peg_arena::save()`).
-     * Hand it back to `parseChatResponse()` unchanged. May be absent for
-     * formats that don't need a parser (content-only, legacy).
+     * Opaque parser handle (`llama-node-parser:<id>`). Hand it back to
+     * `parseChatResponse()` unchanged, on the same model instance; only the
+     * 16 most recent handles per instance stay valid, so don't persist it.
+     * May be absent for formats that don't need a parser (content-only, legacy).
      */
     parser?: string;
     /**
@@ -427,8 +454,7 @@ export interface ChatTemplateJinjaResult {
     generationPrompt?: string;
     /**
      * Auto-generated GBNF grammar that constrains tool-call / json-schema
-     * output. Present when tools or jsonSchema were provided, or when the
-     * caller-supplied `grammar` was passed through unchanged.
+     * output. Present only when `tools` or `jsonSchema` produced one.
      */
     grammar?: string;
     /**
@@ -545,7 +571,8 @@ export type QuantizeFtype =
     | 'IQ1_S' | 'IQ1_M'
     | 'IQ4_NL' | 'IQ4_XS'
     | 'TQ1_0' | 'TQ2_0'
-    | 'MXFP4_MOE' | 'NVFP4' | 'Q1_0' | 'Q2_0';
+    | 'MXFP4_MOE' | 'NVFP4' | 'Q1_0' | 'Q2_0'
+    | 'PTQ1_0';
 
 export interface QuantizeOptions {
     /** Target quantization ftype. Required. Accepts a string name or the raw enum value. */
@@ -564,6 +591,14 @@ export interface QuantizeOptions {
     keepSplit?: boolean;
     /** Compute and report final size without actually writing the output. */
     dryRun?: boolean;
+    /**
+     * Cancels the conversion. llama.cpp stops at the next tensor boundary,
+     * the truncated output file is deleted (single-file output; with
+     * `keepSplit` the shards are left on disk), and the Promise rejects with
+     * `signal.reason` or an `AbortError`. An already-aborted signal rejects
+     * before any file is touched.
+     */
+    signal?: AbortSignal;
 }
 
 export declare class LlamaModel {
@@ -691,6 +726,7 @@ export declare class LlamaModelPool {
 /**
  * Convert a GGUF file from one quantization to another. Runs on a worker
  * thread; the returned Promise resolves once the output has been written.
+ * Cancellable via `opts.signal`.
  */
 export declare function quantize(
     inputPath: string,
@@ -760,5 +796,5 @@ export declare function inspect(path: string, opts?: InspectOptions): Promise<Gg
 /** Flush the in-process `inspect()` memoization cache. */
 export declare function clearInspectCache(): void;
 
-/** Upstream llama.cpp version string (e.g. "0.6.0"), for diagnostics. */
+/** Upstream llama.cpp version string (e.g. "1.2.0-dev"), for diagnostics. */
 export declare function llamaVersion(): string;

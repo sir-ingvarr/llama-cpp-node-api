@@ -183,6 +183,46 @@ describe('quantize()', () => {
         await assert.rejects(quantize(MISSING_GGUF, out, { ftype: 'Q8_0' }),
             /llama_model_quantize failed/);
     });
+
+    it('lists PTQ1_0 (ternary ftype new in the 0.17 llama.cpp bump)', () => {
+        assert.ok(quantizeFtypes().includes('PTQ1_0'));
+    });
+
+    it('an already-aborted signal rejects with its reason before touching files', async () => {
+        const out = path.join(os.tmpdir(), `llama-node-test-quant-abort-${process.pid}.gguf`);
+        const ac = new AbortController();
+        const reason = new Error('stop right there');
+        ac.abort(reason);
+        await assert.rejects(quantize(MISSING_GGUF, out, { ftype: 'Q8_0', signal: ac.signal }),
+            (err) => err === reason);
+        assert.equal(fs.existsSync(out), false);
+
+        const ac2 = new AbortController();
+        ac2.abort();
+        await assert.rejects(quantize(MISSING_GGUF, out, { ftype: 'Q8_0', signal: ac2.signal }),
+            (err) => err.name === 'AbortError');
+    });
+
+    it('an abort that lands before any write never deletes an existing output', async () => {
+        const out = path.join(os.tmpdir(), `llama-node-test-quant-keep-${process.pid}.gguf`);
+        fs.writeFileSync(out, 'precious');
+        try {
+            const ac = new AbortController();
+            const run = quantize(MISSING_GGUF, out, { ftype: 'Q8_0', signal: ac.signal });
+            ac.abort();   // queued worker sees the flag before llama.cpp opens anything
+            await assert.rejects(run, (err) => err.name === 'AbortError');
+            assert.equal(fs.readFileSync(out, 'utf8'), 'precious');
+        } finally {
+            fs.rmSync(out, { force: true });
+        }
+    });
+
+    it('a signal that never fires leaves native errors untouched', async () => {
+        const out = path.join(os.tmpdir(), `llama-node-test-quant-${process.pid}.gguf`);
+        await assert.rejects(
+            quantize(MISSING_GGUF, out, { ftype: 'Q8_0', signal: new AbortController().signal }),
+            /llama_model_quantize failed/);
+    });
 });
 
 describe('LlamaModelPool registry', () => {

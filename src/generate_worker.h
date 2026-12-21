@@ -69,6 +69,10 @@ struct GenerateParams {
     std::vector<std::string> grammar_trigger_patterns;
     std::vector<int32_t>     grammar_trigger_tokens;
     std::vector<std::string> preserved_tokens;  // reserved for future use
+    // Text already at the end of the prompt that an *eager* grammar must
+    // consume first (applyChatTemplateJinja's generationPrompt for template
+    // grammars). Ignored for lazy grammars, as in common_sampler_init.
+    std::string              grammar_prefill;
 
     std::vector<std::string> stop_sequences;
 
@@ -90,7 +94,7 @@ struct GenerateParams {
     std::string              reasoning_budget_prefill;
 };
 
-// GenerateWorker runs llama_decode on a libuv worker thread and streams
+// GenerateWorker runs llama_process on a libuv worker thread and streams
 // token text back to JS via AsyncProgressQueueWorker.
 class GenerateWorker : public Napi::AsyncProgressQueueWorker<TokenChunk> {
 public:

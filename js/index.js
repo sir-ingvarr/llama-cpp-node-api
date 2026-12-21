@@ -36,6 +36,31 @@ function loadAddon() {
 
 const addon = loadAddon();
 
+// Native instances that still own a model. `process.exit()` on the main
+// thread skips N-API env cleanup hooks and finalizers, so an undisposed
+// model would reach the GPU backend's static destructors with its buffers
+// still allocated; Metal asserts on that and aborts the process (exit status
+// 134 instead of the requested code). Dispose them on 'exit' instead. Weak
+// references: an instance the caller simply drops stays collectable.
+const liveNatives = new Set();
+const liveNativesGc = new FinalizationRegistry((ref) => liveNatives.delete(ref));
+function trackNative(native) {
+    const ref = new WeakRef(native);
+    liveNatives.add(ref);
+    liveNativesGc.register(native, ref, ref);
+    return ref;
+}
+function untrackNative(ref) {
+    liveNatives.delete(ref);
+    liveNativesGc.unregister(ref);
+}
+process.on('exit', () => {
+    for (const ref of liveNatives) {
+        try { ref.deref()?.dispose(); } catch (_) {}
+    }
+    liveNatives.clear();
+});
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -228,6 +253,7 @@ function normalizeModelOpts(opts) {
 
 class LlamaModel {
     #native;
+    #nativeRef;
     #disposed = false;
 
     /**
@@ -244,6 +270,7 @@ class LlamaModel {
         this.#native = _handle === undefined
             ? new addon.LlamaModel(modelPath, nopts)
             : new addon.LlamaModel(modelPath, nopts, _handle);
+        this.#nativeRef = trackNative(this.#native);
     }
 
     /**
@@ -350,7 +377,7 @@ class LlamaModel {
                 throw err;
             }
             // Natural channel completion. Native exits cleanly on abort too
-            // (ret==2 from llama_decode → close(null)), so we still need to
+            // (ret==2 from llama_process → close(null)), so we still need to
             // surface the abort intent here.
             if (aborted) throw signal.reason ?? makeAbortError();
         } finally {
@@ -373,6 +400,7 @@ class LlamaModel {
     dispose() {
         if (this.#disposed) return;
         this.#disposed = true;
+        untrackNative(this.#nativeRef);
         this.#native.dispose();
     }
 
@@ -413,9 +441,11 @@ class LlamaModel {
      *
      * Pass the returned `prompt` to `generate()`; if `grammar` is present,
      * forward `grammar`, `grammarTriggerPatterns`, `grammarTriggerTokens`,
-     * `preservedTokens`, and merge `additionalStops` with your own stops.
-     * Use `format` with `common_chat_parse` (not exposed yet) or your own
-     * post-processor to recover tool calls from the generated text.
+     * `preservedTokens`, pass `generationPrompt` as `grammarPrefill` (eager
+     * grammars start with the assistant header), and merge `additionalStops`
+     * with your own stops.
+     * Hand `format`, `parser` and `generationPrompt` to `parseChatResponse()`
+     * to recover content, reasoning and tool calls from the generated text.
      *
      * @param {Array<object>} messages  OAI-format chat messages.
      * @param {import('./index').ApplyChatTemplateJinjaOptions} [opts]
@@ -513,6 +543,10 @@ class LlamaModel {
             if (rendered.grammarTriggerPatterns) genOpts.grammarTriggerPatterns = rendered.grammarTriggerPatterns;
             if (rendered.grammarTriggerTokens)   genOpts.grammarTriggerTokens   = rendered.grammarTriggerTokens;
             if (rendered.preservedTokens)        genOpts.preservedTokens        = rendered.preservedTokens;
+            // Template grammars begin with the generation prompt, which is
+            // already in the prompt — advance the grammar past it (native
+            // ignores this for lazy grammars, mirroring common_sampler).
+            if (rendered.generationPrompt)       genOpts.grammarPrefill         = rendered.generationPrompt;
         }
         // Reasoning budget: cap tokens inside the template's thinking block.
         // Needs the template-detected tags; silently skipped when the
@@ -766,6 +800,11 @@ class LlamaModelPool {
  * Convert a GGUF file from one quantization to another.
  * Runs on a libuv worker thread; returns a Promise that resolves when done.
  *
+ * `opts.signal` cancels the conversion: llama.cpp stops at the next tensor
+ * boundary, the partially written output file is removed (single-file
+ * output; with `keepSplit` the shard files are left as-is), and the Promise
+ * rejects with `signal.reason` (or an `AbortError`).
+ *
  * @param {string} inputPath    Source .gguf (typically F16 or F32).
  * @param {string} outputPath   Destination .gguf.
  * @param {import('./index').QuantizeOptions} opts
@@ -781,11 +820,39 @@ function quantize(inputPath, outputPath, opts) {
     if (!opts || (typeof opts.ftype !== 'string' && typeof opts.ftype !== 'number')) {
         return Promise.reject(new TypeError('quantize: opts.ftype is required (string name or enum value)'));
     }
+    const { signal, ...nativeOpts } = opts;
+    if (signal?.aborted) {
+        return Promise.reject(signal.reason ?? makeAbortError());
+    }
     return new Promise((resolve, reject) => {
-        addon.quantize(inputPath, outputPath, opts, err => {
-            if (err) reject(err);
-            else     resolve();
+        let onAbort;
+        const cancel = addon.quantize(inputPath, outputPath, nativeOpts, err => {
+            signal?.removeEventListener('abort', onAbort);
+            if (!err) {
+                // Completed — an abort that landed after the last tensor is
+                // too late to matter; the output is whole.
+                resolve();
+            } else if (signal?.aborted) {
+                const fail = () => reject(signal.reason ?? makeAbortError());
+                // Only "quantize interrupted" means llama.cpp stopped inside
+                // its write loop, i.e. it already truncated outputPath. Drop
+                // the partial file before settling. Any other error (queued
+                // abort, failure before the output was opened) must leave a
+                // pre-existing file alone.
+                if (/quantize interrupted/.test(err.message) &&
+                    !nativeOpts.keepSplit && !nativeOpts.dryRun) {
+                    fs.promises.unlink(outputPath).catch(() => {}).then(fail);
+                } else {
+                    fail();
+                }
+            } else {
+                reject(err);
+            }
         });
+        if (signal) {
+            onAbort = () => cancel();
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
     });
 }
 
@@ -867,7 +934,7 @@ function clearInspectCache() {
     _inspectCache.clear();
 }
 
-/** Upstream llama.cpp version string (e.g. "0.6.0"), for diagnostics. */
+/** Upstream llama.cpp version string (e.g. "1.2.0-dev"), for diagnostics. */
 function llamaVersion() {
     return addon.llamaVersion();
 }

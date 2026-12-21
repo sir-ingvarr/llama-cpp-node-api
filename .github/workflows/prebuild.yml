@@ -8,10 +8,19 @@ on:
   # publishing (the publish job is gated on a tag ref below). Use this to
   # confirm Windows/Linux compile green before cutting a release tag.
   workflow_dispatch:
+  # Same dry run, automatically, when a pull request against main is opened
+  # (or reopened): the only place Linux/Windows/Vulkan get compiled and
+  # unit-tested before a tag. Later pushes to the PR don't re-run the five
+  # platform matrix (build.yml covers those on one platform); add
+  # `synchronize` to `types` to change that, or use the manual trigger.
+  pull_request:
+    branches: [main]
+    types: [opened, reopened]
 
+# Read-only by default, so PR runs can't write to the repo or mint an npm
+# OIDC token. The publish job asks for what it needs.
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   # Build the native binary on every target platform and upload it as an
@@ -177,11 +186,14 @@ jobs:
   # because it `needs: build`, a partial build never publishes anything.
   publish:
     needs: build
-    # Only publish on a real tag push. A manual workflow_dispatch run builds
-    # the full matrix but skips this job, so you can dry-run the Windows/Linux
+    # Only publish on a real tag push. A manual workflow_dispatch run or a
+    # pull_request run builds the full matrix but skips this job, so you can dry-run the Windows/Linux
     # compile without publishing anything or consuming a version number.
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create the GitHub release
+      id-token: write   # npm trusted publishing (OIDC)
 
     steps:
       - uses: actions/checkout@v6

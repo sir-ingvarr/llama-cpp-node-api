@@ -2,11 +2,11 @@
 //
 // Wraps libcommon's common_chat_templates_apply() / common_chat_parse(), which:
 //   - renders the model's built-in Jinja chat template with tools / json_schema
-//   - auto-generates a GBNF grammar that constrains the model's tool-call output
-//     (emits lazy-grammar triggers + stops + preserved tokens; tags the output
-//     with a parser "format" name)
+//   - auto-generates a GBNF grammar that constrains the model's tool-call /
+//     json-schema output (eager, or lazy with triggers; plus stops and
+//     preserved tokens) and tags the output with a parser "format" name
 //   - parses model-side responses back into { content, reasoning, tool_calls }
-//     via a serialised PEG arena.
+//     with the PEG parser built for that render (see "Parser cache" below).
 //
 // Auto-fallback: some GGUFs store a legacy template *alias* (e.g. the literal
 // string "mistral-v7-tekken") in tokenizer.chat_template instead of Jinja
@@ -215,9 +215,11 @@ static common_chat_format parse_format_name(const std::string & name) {
 // Returns:
 //   { prompt, format,
 //     parser?,                          -- opaque handle to a cached PEG arena
+//     generationPrompt?,
 //     grammar?, grammarLazy?,
 //     grammarTriggerPatterns?, grammarTriggerTokens?,
-//     preservedTokens?, additionalStops? }
+//     preservedTokens?, additionalStops?,
+//     thinkingStartTag?, thinkingEndTags? }
 //
 // On alias-only templates, returns:
 //   { prompt, format: "legacy" }
@@ -333,6 +335,9 @@ Napi::Value LlamaModel::ApplyChatTemplateJinja(const Napi::CallbackInfo & info) 
     inputs.add_generation_prompt = true;
     inputs.parallel_tool_calls   = false;
     inputs.enable_thinking       = true;
+    // Without this the generated parser leaves the thinking block inside
+    // `content` and reasoningContent stays empty (the default is NONE).
+    inputs.reasoning_format      = COMMON_REASONING_FORMAT_AUTO;
     inputs.tool_choice           = COMMON_CHAT_TOOL_CHOICE_AUTO;
 
     if (opts.Has("addGenerationPrompt") && opts.Get("addGenerationPrompt").IsBoolean()) {
@@ -379,7 +384,10 @@ Napi::Value LlamaModel::ApplyChatTemplateJinja(const Napi::CallbackInfo & info) 
 
     // ---- Build return object ----
     Napi::Object result = Napi::Object::New(env);
-    result.Set("prompt", Napi::String::New(env, params.prompt));
+    // params.prompt is a list of parts (template text vs. user input). The
+    // joined string matches upstream's default (chat_input_special = true:
+    // special tokens inside user content are parsed like template text).
+    result.Set("prompt", Napi::String::New(env, params.prompt.str()));
     result.Set("format", Napi::String::New(env, common_chat_format_name(params.format)));
     if (!params.parser.empty()) {
         if (!parser_cache_) parser_cache_ = new ParserCache();
@@ -491,11 +499,16 @@ Napi::Value LlamaModel::ParseChatResponse(const Napi::CallbackInfo & info) {
         return env.Undefined();
     }
 
+    // Parsers are token-aware (upstream #29307): special tokens such as
+    // Gemma's <|tool_call> are matched by id, so text-only input silently
+    // misses them. Re-tokenize like common_chat_session does; the helper
+    // falls back to text-only when pieces don't round-trip.
+    auto to_input = [this](const std::string & s) {
+        return vocab_ ? common_chat_input_tokenize(vocab_, s) : common_chat_input(s);
+    };
     if (opts.Has("generationPrompt") && opts.Get("generationPrompt").IsString()) {
-        // common_chat_input's text-only form (tokens unknown) — the parser
-        // only needs the text to strip/continue the assistant prefill.
-        pparams.generation_prompt = common_chat_input(
-            opts.Get("generationPrompt").As<Napi::String>().Utf8Value());
+        pparams.generation_prompt =
+            to_input(opts.Get("generationPrompt").As<Napi::String>().Utf8Value());
     }
     // `parseToolCalls` was dropped upstream in the chat refactor (#30210) —
     // tool calls are now always parsed when the format has them. The option
@@ -535,7 +548,7 @@ Napi::Value LlamaModel::ParseChatResponse(const Napi::CallbackInfo & info) {
 
     common_chat_msg msg;
     try {
-        msg = common_chat_parse(common_chat_input(text), is_partial, pparams);
+        msg = common_chat_parse(to_input(text), is_partial, pparams);
     } catch (const std::exception & e) {
         Napi::Error::New(env, std::string("common_chat_parse failed: ") + e.what())
             .ThrowAsJavaScriptException();

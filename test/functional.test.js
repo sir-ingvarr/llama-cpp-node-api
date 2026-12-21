@@ -4,7 +4,7 @@
 //
 // The whole suite self-skips when LLAMA_NODE_MODEL_PATH is not set, so unit
 // tests stay green in environments without a model. Any chat-capable
-// instruct model works; a small one (e.g. Qwen3-0.6B Q8_0) keeps CI fast.
+// instruct model works; a small one (e.g. Qwen2.5-1.5B Q6_K) keeps runs fast.
 //
 // Optional:
 //   LLAMA_NODE_LORA_PATH — a LoRA adapter matching the model; enables the
@@ -16,8 +16,9 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawnSync } = require('child_process');
 
-const { LlamaModel, LlamaModelPool, inspect } = require('../js');
+const { LlamaModel, LlamaModelPool, inspect, quantize } = require('../js');
 
 const MODEL = process.env.LLAMA_NODE_MODEL_PATH;
 const LORA  = process.env.LLAMA_NODE_LORA_PATH;
@@ -32,6 +33,23 @@ async function collect(gen) {
     let text = '';
     for await (const tok of gen) text += typeof tok === 'string' ? tok : tok.text;
     return text;
+}
+
+// A question as the model expects to see it: rendered through its chat
+// template (thinking off), with the template's stops. Instruct models are
+// out of distribution on a bare prompt (Gemma 4 answers "The sun is" with
+// "a a a a a…"), which makes a readability check on raw continuation test
+// the model, not the code path. Falls back to the raw text when the model
+// has no usable template.
+function chatPrompt(m, question) {
+    if (m.chatTemplate) {
+        try {
+            const r = m.applyChatTemplateJinja(
+                [{ role: 'user', content: question }], { enableThinking: false });
+            return { prompt: r.prompt, stop: r.additionalStops };
+        } catch (_) { /* template can't render: use the raw text */ }
+    }
+    return { prompt: question, stop: undefined };
 }
 
 // Sanity-check that generated text looks like language rather than a stuck
@@ -64,6 +82,19 @@ describeModel('LlamaModel functional', () => {
     after(() => {
         model?.dispose();
     });
+
+    // Tests that load their own instance of MODEL run with the shared one
+    // unloaded. Two copies of a big model (e.g. a 12B Q6_K) can exceed the
+    // Metal working set, which fails at random with
+    // kIOGPUCommandBufferCallbackErrorOutOfMemory → "llama_process failed, ret=-3".
+    async function exclusive(fn) {
+        model.dispose();
+        try {
+            return await fn();
+        } finally {
+            model = await LlamaModel.load(MODEL, { nCtx: 512 });
+        }
+    }
 
     // Fresh-KV generation with quiet defaults; tests override as needed.
     const gen = (prompt, opts = {}) =>
@@ -176,6 +207,28 @@ describeModel('LlamaModel functional', () => {
         });
     });
 
+    describe('context accumulation', () => {
+        // Positions are explicit with llama.cpp's llama_batch_ext: a
+        // follow-up generate() must continue at the end of the KV sequence.
+        it('a split prompt continues exactly like the single-shot prompt', async () => {
+            // Decode "…Paris." (the 1 sampled token is never fed back), then
+            // continue without resetting. Same tokens, same positions →
+            // same greedy output as the joined prompt.
+            await collect(gen('The capital of France is Paris.', { nPredict: 1, temperature: 0 }));
+            const split = await collect(model.generate(' The capital of Italy is',
+                { nPredict: 4, temperature: 0 }));
+            const whole = await collect(gen('The capital of France is Paris. The capital of Italy is',
+                { nPredict: 4, temperature: 0 }));
+            assert.equal(split, whole);
+        });
+
+        it('overflowing the context is a clean error', async () => {
+            await assert.rejects(collect(gen('word '.repeat(2000), { nPredict: 2 })),
+                /context size exceeded/);
+            assert.equal(typeof await collect(gen('Hi', { nPredict: 2 })), 'string');
+        });
+    });
+
     describe('samplers', () => {
         const configs = {
             'typical-p':   { typicalP: 0.9 },
@@ -239,6 +292,24 @@ describeModel('LlamaModel functional', () => {
             }
         });
 
+        it('an invalid grammar rejects instead of crashing the process', async () => {
+            // ≤ 0.16 pushed a null sampler into the chain and aborted.
+            for (const grammar of ['root ::= [', 'root ::= undefined_rule']) {
+                await assert.rejects(collect(gen('Hi', { grammar })),
+                    /failed to parse grammar/);
+            }
+            // The model is still usable afterwards.
+            assert.equal(await collect(gen('Is water wet? Answer:', {
+                nPredict: 8, grammar: YES_NO,
+            })).then((o) => ['yes', 'no'].includes(o)), true);
+        });
+
+        it('a grammarPrefill the grammar rejects is a clear error', async () => {
+            await assert.rejects(
+                collect(gen('Hi', { grammar: YES_NO, grammarPrefill: 'maybe' })),
+                /grammarPrefill does not match the grammar/);
+        });
+
         it('a lazy grammar stays inactive until its trigger fires', async () => {
             // The trigger pattern can never match, so the grammar must not
             // constrain the output at all.
@@ -271,13 +342,33 @@ describeModel('LlamaModel functional', () => {
             assertReadableText(result.content || result.reasoningContent, 'chat() content');
         });
 
+        it('chat() moves the thinking block out of content into reasoningContent', async (t) => {
+            if (!model.chatTemplate) return t.skip('model has no chat template');
+            const messages = [{ role: 'user', content: 'What is 17 + 25? Think it through, then answer.' }];
+            const tag = model.applyChatTemplateJinja(messages).thinkingStartTag?.trim();
+            if (!tag) return t.skip('template has no thinking block');
+            // ≤ 0.16 never asked the parser to extract reasoning: the block
+            // stayed in `content` and reasoningContent was always ''.
+            const res = await model.chat({ messages, nPredict: 256, temperature: 0, resetContext: true });
+            assert.ok(!res.content.includes(tag),
+                `thinking tag left in content: ${JSON.stringify(res.content.slice(0, 120))}`);
+            assert.ok(res.reasoningContent.length > 0, 'reasoningContent is empty');
+            // With thinking off, the template's empty block must not leak either.
+            const off = await model.chat({
+                messages, enableThinking: false, nPredict: 32, temperature: 0, resetContext: true,
+            });
+            assert.ok(!off.content.includes(tag),
+                `empty thinking block left in content: ${JSON.stringify(off.content.slice(0, 120))}`);
+        });
+
         it('jsonSchema flows through the template into a working grammar', async (t) => {
             if (!model.chatTemplate) return t.skip('model has no chat template');
             let rendered;
             try {
                 rendered = model.applyChatTemplateJinja(
                     [{ role: 'user', content: 'Give me a color as JSON.' }],
-                    { jsonSchema: {
+                    { enableThinking: false,   // thinking models would spend nPredict in <think>
+                      jsonSchema: {
                         type: 'object',
                         properties: { color: { type: 'string' } },
                         required: ['color'],
@@ -286,29 +377,91 @@ describeModel('LlamaModel functional', () => {
                 return t.skip(`template cannot render schemas: ${e.message}`);
             }
             assert.ok(rendered.grammar, 'no grammar emitted for jsonSchema');
+            // Template grammars begin with the assistant header that is
+            // already in the prompt; grammarPrefill advances past it.
             const out = await collect(gen(rendered.prompt, {
-                nPredict: 64, grammar: rendered.grammar,
+                nPredict: 64, temperature: 0, grammar: rendered.grammar,
+                grammarPrefill: rendered.generationPrompt,
                 stop: rendered.additionalStops,
             }));
-            const parsed = JSON.parse(out);
-            assert.equal(typeof parsed.color, 'string');
+            const parsed = model.parseChatResponse(out, {
+                format: rendered.format, parser: rendered.parser,
+                generationPrompt: rendered.generationPrompt,
+            });
+            const json = JSON.parse(parsed.content.replace(/^```json\s*|\s*```$/g, ''));
+            assert.equal(typeof json.color, 'string');
+        });
+
+        it('chat() with tools returns a parsed tool call', async (t) => {
+            if (!model.chatTemplate) return t.skip('model has no chat template');
+            const tools = [{ type: 'function', function: {
+                name: 'get_weather', description: 'Current weather for a city.',
+                parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+            } }];
+            let rendered;
+            try {
+                rendered = model.applyChatTemplateJinja([{ role: 'user', content: 'x' }],
+                    { tools, toolChoice: 'required' });
+            } catch (e) {
+                return t.skip(`template cannot render tools: ${e.message}`);
+            }
+            // Templates without tool calling (e.g. Gemma 3) render the
+            // prompt but emit no tool-call grammar; the model then answers
+            // in prose, which is correct behaviour, not a parsing failure.
+            if (!rendered.grammar) {
+                return t.skip(`template has no tool-call support (format ${rendered.format})`);
+            }
+            // Parsing is token-aware upstream: special tokens such as
+            // <tool_call> / <|tool_call> must reach the parser as token ids,
+            // or tool calls silently come back empty.
+            const res = await model.chat({
+                messages: [{ role: 'user', content: 'What is the weather in Paris?' }],
+                tools, toolChoice: 'required',
+                nPredict: 96, temperature: 0, resetContext: true,
+            });
+            assert.equal(res.toolCalls.length, 1, `no tool call parsed from ${JSON.stringify(res.raw)}`);
+            assert.equal(res.toolCalls[0].name, 'get_weather');
+            assert.match(JSON.parse(res.toolCalls[0].arguments).city, /paris/i);
+        });
+
+        it('chat() with jsonSchema returns schema-shaped JSON content', async (t) => {
+            if (!model.chatTemplate) return t.skip('model has no chat template');
+            const res = await model.chat({
+                messages: [{ role: 'user', content: 'Give me a color as JSON.' }],
+                jsonSchema: {
+                    type: 'object',
+                    properties: { color: { type: 'string' } },
+                    required: ['color'],
+                },
+                enableThinking: false,
+                nPredict: 64, temperature: 0, resetContext: true,
+            });
+            // Regression (≤ 0.16): the grammar was not prefilled with the
+            // generation prompt, so the model re-emitted the assistant
+            // header into the output before the JSON.
+            assert.ok(!res.raw.includes(model.applyChatTemplateJinja(
+                [{ role: 'user', content: 'x' }]).generationPrompt ?? '\u0000'),
+                `assistant header leaked into output: ${JSON.stringify(res.raw)}`);
+            const json = JSON.parse(res.content.replace(/^```json\s*|\s*```$/g, ''));
+            assert.equal(typeof json.color, 'string');
         });
     });
 
     describe('context options', () => {
-        it('quantized KV cache + forced flash attention generate readable text', async () => {
+        it('quantized KV cache + forced flash attention generate readable text', () => exclusive(async () => {
             const scratch = await LlamaModel.load(MODEL, {
                 nCtx: 256, cacheTypeK: 'q8_0', cacheTypeV: 'q8_0', flashAttention: 'on',
             });
             try {
-                const out = await collect(scratch.generate('The sun is', {
-                    nPredict: 16, resetContext: true, temperature: 0,
+                const { prompt, stop } = chatPrompt(scratch, 'In one short sentence, what is the sun?');
+                const out = await collect(scratch.generate(prompt, {
+                    nPredict: 24, resetContext: true, temperature: 0, stop,
                 }));
                 assertReadableText(out, 'quantized KV generation');
             } finally {
                 scratch.dispose();
             }
-        });
+        }));
     });
 
     describe('reasoning budget', () => {
@@ -316,7 +469,7 @@ describeModel('LlamaModel functional', () => {
             // Pre-arm via the prefill so counting starts at token 0 even on
             // non-thinking models; the forced end tag must then appear early.
             const out = await collect(gen('Puzzle: 2+2=? Work it out.', {
-                nPredict: 64,
+                nPredict: 64, temperature: 0,   // unseeded sampling sometimes ends at token 0
                 reasoningBudget: 8,
                 reasoningBudgetStartTag: '<think>',
                 reasoningBudgetEndTags: ['</think>'],
@@ -341,6 +494,25 @@ describeModel('LlamaModel functional', () => {
                 await collect(gen('Count to five:', { nPredict: 4 }));
                 const restored = await model.loadState(statePath);
                 assert.deepEqual(restored, tokens);
+            } finally {
+                fs.rmSync(statePath, { force: true });
+            }
+        });
+
+        it('generate() continues from a restored state', async () => {
+            const statePath = path.join(os.tmpdir(), `llama-node-test-state2-${process.pid}.bin`);
+            try {
+                const prompt = 'The capital of France is Paris.';
+                await collect(gen(prompt, { nPredict: 1, temperature: 0 }));
+                await model.saveState(statePath, { tokens: model.tokenize(prompt) });
+                const live = await collect(model.generate(' The capital of Italy is',
+                    { nPredict: 4, temperature: 0 }));
+
+                await collect(gen('Something unrelated', { nPredict: 2 }));
+                await model.loadState(statePath);
+                const restored = await collect(model.generate(' The capital of Italy is',
+                    { nPredict: 4, temperature: 0 }));
+                assert.equal(restored, live);
             } finally {
                 fs.rmSync(statePath, { force: true });
             }
@@ -412,7 +584,7 @@ describeModel('LlamaModel functional', () => {
             await assert.rejects(model.embed('hello'), /embeddings: true/);
         });
 
-        it('embed() returns a Float32Array of n_embd length', async () => {
+        it('embed() returns a Float32Array of n_embd length', () => exclusive(async () => {
             const embedModel = await LlamaModel.load(MODEL, { nCtx: 256, embeddings: true });
             try {
                 const vec = await embedModel.embed('hello world');
@@ -422,18 +594,36 @@ describeModel('LlamaModel functional', () => {
             } finally {
                 embedModel.dispose();
             }
-        });
+        }));
+
+        it('a pooled embeddings model still generates, and embed() is unaffected', () => exclusive(async () => {
+            // Upstream skips the LM head for pooled embedding contexts; the
+            // wrapper turns embeddings off for the duration of generate().
+            // ≤ 0.16 + this llama.cpp would hit GGML_ASSERT(logits != nullptr).
+            const m = await LlamaModel.load(MODEL, { nCtx: 256, embeddings: true, poolingType: 'mean' });
+            try {
+                const before = await m.embed('hello world');
+                const { prompt, stop } = chatPrompt(m, 'In one short sentence, what is the capital of France?');
+                const out = await collect(m.generate(prompt,
+                    { nPredict: 24, temperature: 0, stop }));
+                assertReadableText(out, 'generate on pooled embeddings model');
+                const after = await m.embed('hello world');
+                assert.deepEqual(after, before);
+            } finally {
+                m.dispose();
+            }
+        }));
     });
 
     describe('LoRA', () => {
-        it('rejects a nonexistent adapter path', async () => {
+        it('rejects a nonexistent adapter path', () => exclusive(async () => {
             await assert.rejects(
                 LlamaModel.load(MODEL, { nCtx: 256, loras: ['/nonexistent/adapter.gguf'] }),
                 /Failed to load LoRA adapter/);
-        });
+        }));
 
         const itLora = LORA ? it : it.skip;
-        itLora('loads and generates with a real adapter (LLAMA_NODE_LORA_PATH)', async () => {
+        itLora('loads and generates with a real adapter (LLAMA_NODE_LORA_PATH)', () => exclusive(async () => {
             const loraModel = await LlamaModel.load(MODEL, {
                 nCtx: 256, loras: [{ path: LORA, scale: 1.0 }],
             });
@@ -445,6 +635,29 @@ describeModel('LlamaModel functional', () => {
             } finally {
                 loraModel.dispose();
             }
+        }));
+    });
+
+    describe('quantize()', () => {
+        const out = path.join(os.tmpdir(), `llama-node-test-requant-${process.pid}.gguf`);
+        after(() => fs.rmSync(out, { force: true }));
+
+        it('dryRun resolves without writing the output', async () => {
+            await quantize(MODEL, out, { ftype: 'Q4_0', allowRequantize: true, dryRun: true });
+            assert.equal(fs.existsSync(out), false);
+        });
+
+        it('opts.signal stops a running conversion and removes the partial file', async () => {
+            const ac = new AbortController();
+            const run = quantize(MODEL, out, { ftype: 'Q4_0', allowRequantize: true, signal: ac.signal });
+            // Abort once the output file exists, i.e. tensors are being written.
+            const t0 = Date.now();
+            while (!fs.existsSync(out) && Date.now() - t0 < 30_000) {
+                await new Promise((r) => setTimeout(r, 10));
+            }
+            ac.abort();
+            await assert.rejects(run, (err) => err.name === 'AbortError');
+            assert.equal(fs.existsSync(out), false, 'partial output left behind');
         });
     });
 
@@ -460,7 +673,7 @@ describeModel('LlamaModel functional', () => {
     });
 
     describe('lifecycle', () => {
-        it('pool loads, generates, and unload disposes', async () => {
+        it('pool loads, generates, and unload disposes', () => exclusive(async () => {
             const pool = new LlamaModelPool();
             pool.register('m', MODEL, { nCtx: 256 });
             const out = await collect(pool.generate('m', 'Hello', {
@@ -471,9 +684,28 @@ describeModel('LlamaModel functional', () => {
             pool.unload('m');
             assert.throws(() => instance.tokenize('x'), /has been disposed/);
             pool.dispose();
-        });
+        }));
 
-        it('use-after-dispose throws a clear error', async () => {
+        it('process.exit() with an undisposed model exits with the requested code', () => exclusive(async () => {
+            // ≤ 0.16 on macOS: Metal's static destructors found the model's
+            // buffers still allocated and aborted (status 134 / SIGABRT),
+            // also in the middle of a generation.
+            const script = `
+                const { LlamaModel } = require(${JSON.stringify(path.resolve(__dirname, '..', 'js'))});
+                (async () => {
+                    const m = await LlamaModel.load(${JSON.stringify(MODEL)}, { nCtx: 256 });
+                    let n = 0;
+                    for await (const _ of m.generate('Write a long story.', { nPredict: 200 })) {
+                        if (++n === 3) process.exit(7);
+                    }
+                    process.exit(7);
+                })();`;
+            const child = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' });
+            assert.equal(child.signal, null, `child died on ${child.signal}: ${child.stderr.slice(-400)}`);
+            assert.equal(child.status, 7);
+        }));
+
+        it('use-after-dispose throws a clear error', () => exclusive(async () => {
             const scratch = await LlamaModel.load(MODEL, { nCtx: 256 });
             scratch.dispose();
             scratch.dispose(); // idempotent
@@ -481,6 +713,6 @@ describeModel('LlamaModel functional', () => {
             assert.throws(() => scratch.getModelInfo(), /has been disposed/);
             assert.throws(() => scratch.memoryUsage(), /has been disposed/);
             await assert.rejects(collect(scratch.generate('x')), /has been disposed/);
-        });
+        }));
     });
 });

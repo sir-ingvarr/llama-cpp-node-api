@@ -1,5 +1,6 @@
 #include "generate_worker.h"
 #include "addon_state.h"
+#include "batch_util.h"
 
 #include "reasoning-budget.h"  // libcommon: common_reasoning_budget_init
 
@@ -47,6 +48,25 @@ static std::vector<llama_token> tokenize_special(
     if (llama_tokenize(vocab, text.c_str(), (int32_t)text.size(),
                        toks.data(), (int32_t)toks.size(), false, true) < 0) {
         return {};
+    }
+    return toks;
+}
+
+// Tokens of an assistant-turn prefix that is already in the prompt (the
+// template's generation prompt), for feeding to a sampler's state machine.
+// Mirrors common_sampler_init: a leading space token that the tokenizer
+// injected (absent from the text itself) is skipped.
+static std::vector<llama_token> prefill_tokens(
+    const llama_vocab * vocab, const std::string & text)
+{
+    std::vector<llama_token> toks = tokenize_special(vocab, text);
+    if (!toks.empty()) {
+        char pbuf[64];
+        int pn = llama_token_to_piece(vocab, toks[0], pbuf, sizeof(pbuf), 0, true);
+        if (pn > 0 && std::isspace((unsigned char)pbuf[0]) &&
+            !std::isspace((unsigned char)text[0])) {
+            toks.erase(toks.begin());
+        }
     }
     return toks;
 }
@@ -128,6 +148,21 @@ void GenerateWorker::Execute(const ExecutionProgress & progress) {
     llama_context *     ctx   = owner_->ctx();
     const llama_vocab * vocab = owner_->vocab();
 
+    // A context with embeddings on and a pooling type other than NONE
+    // skips the LM head and outputs no logits (upstream #30445), so sampling
+    // would hit a GGML_ASSERT. Switch embeddings off for this generation and
+    // back on afterwards, as llama-server does per batch. Runs under
+    // ctx_mutex_; the guard is destroyed before `lock` releases it.
+    struct EmbeddingsOffGuard {
+        llama_context * ctx = nullptr;
+        ~EmbeddingsOffGuard() { if (ctx) llama_set_embeddings(ctx, true); }
+    } embd_guard;
+    if (owner_->is_embedding_mode() &&
+        llama_pooling_type(ctx) != LLAMA_POOLING_TYPE_NONE) {
+        llama_set_embeddings(ctx, false);
+        embd_guard.ctx = ctx;
+    }
+
     const bool is_first =
         llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == -1;
 
@@ -203,23 +238,9 @@ void GenerateWorker::Execute(const ExecutionProgress & progress) {
             // Feed the assistant-turn prefix already present in the prompt
             // (e.g. a template that pre-opens "<think>") so the state machine
             // starts counting if the block is already open. Mirrors
-            // common_sampler_init's prefill handling, including the skip of a
-            // tokenizer-injected leading space.
-            if (!p_.reasoning_budget_prefill.empty()) {
-                const llama_tokens prefill =
-                    tokenize_special(vocab, p_.reasoning_budget_prefill);
-                for (size_t i = 0; i < prefill.size(); ++i) {
-                    if (i == 0) {
-                        char pbuf[64];
-                        int pn = llama_token_to_piece(vocab, prefill[0],
-                                                      pbuf, sizeof(pbuf), 0, true);
-                        if (pn > 0 && std::isspace((unsigned char)pbuf[0]) &&
-                            !std::isspace((unsigned char)p_.reasoning_budget_prefill[0])) {
-                            continue;
-                        }
-                    }
-                    llama_sampler_accept(rbudget, prefill[i]);
-                }
+            // common_sampler_init's prefill handling.
+            for (llama_token t : prefill_tokens(vocab, p_.reasoning_budget_prefill)) {
+                llama_sampler_accept(rbudget, t);
             }
             llama_sampler_chain_add(smpl, rbudget);
         }
@@ -260,14 +281,40 @@ void GenerateWorker::Execute(const ExecutionProgress & progress) {
             for (auto t : p_.grammar_trigger_tokens) {
                 tok_ids.push_back((llama_token)t);
             }
-            llama_sampler_chain_add(smpl,
-                llama_sampler_init_grammar_lazy_patterns(
-                    vocab, p_.grammar.c_str(), "root",
-                    pat_ptrs.data(), pat_ptrs.size(),
-                    tok_ids.data(),  tok_ids.size()));
+            llama_sampler * grmr = llama_sampler_init_grammar_lazy_patterns(
+                vocab, p_.grammar.c_str(), "root",
+                pat_ptrs.data(), pat_ptrs.size(),
+                tok_ids.data(),  tok_ids.size());
+            if (!grmr) {
+                owner_->clear_active_request();
+                SetError("failed to parse grammar");
+                return;
+            }
+            llama_sampler_chain_add(smpl, grmr);
         } else {
-            llama_sampler_chain_add(smpl,
-                llama_sampler_init_grammar(vocab, p_.grammar.c_str(), "root"));
+            llama_sampler * grmr =
+                llama_sampler_init_grammar(vocab, p_.grammar.c_str(), "root");
+            if (!grmr) {
+                owner_->clear_active_request();
+                SetError("failed to parse grammar");
+                return;
+            }
+            // Chat-template grammars (applyChatTemplateJinja().grammar) start
+            // with the generation prompt, which is already at the end of the
+            // prompt. Advance the grammar past it, as common_sampler_init
+            // does for output-format / tool-call grammars; otherwise the
+            // model is forced to emit the assistant header a second time.
+            try {
+                for (llama_token t : prefill_tokens(vocab, p_.grammar_prefill)) {
+                    llama_sampler_accept(grmr, t);
+                }
+            } catch (const std::exception & e) {
+                llama_sampler_free(grmr);
+                owner_->clear_active_request();
+                SetError(std::string("grammarPrefill does not match the grammar: ") + e.what());
+                return;
+            }
+            llama_sampler_chain_add(smpl, grmr);
         }
     }
 
@@ -350,8 +397,22 @@ void GenerateWorker::Execute(const ExecutionProgress & progress) {
         }
     }
 
-    llama_batch batch =
-        llama_batch_get_one(prompt_tokens.data(), (int32_t)prompt_tokens.size());
+    // The extended batch API takes explicit positions: continue the KV
+    // sequence where the previous generate() (or loadState) left it.
+    // Created here, after PrepareContextLocked, because a batch is bound to
+    // its context; destroyed before `lock` releases ctx_mutex_.
+    BatchExtPtr batch = make_batch_ext(ctx);
+    llama_pos   n_past = (llama_pos) n_ctx_used;
+    {
+        std::string batch_err;
+        if (!batch_ext_set_tokens(batch.get(), prompt_tokens.data(),
+                                  (int32_t)prompt_tokens.size(), n_past, batch_err)) {
+            owner_->clear_active_request();
+            SetError(batch_err);
+            return;
+        }
+        n_past += (llama_pos) prompt_tokens.size();
+    }
     llama_token new_token_id = 0;
     int32_t n_decoded = 0;
 
@@ -397,11 +458,11 @@ void GenerateWorker::Execute(const ExecutionProgress & progress) {
             break;
         }
 
-        int ret = llama_decode(ctx, batch);
+        int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret == 2) { break; } // aborted via abort_callback
         if (ret != 0) {
             owner_->clear_active_request();
-            SetError(std::string("llama_decode failed, ret=") +
+            SetError(std::string("llama_process failed, ret=") +
                      std::to_string(ret));
             return;
         }
@@ -502,7 +563,15 @@ void GenerateWorker::Execute(const ExecutionProgress & progress) {
             pending.clear();
         }
 
-        batch = llama_batch_get_one(&new_token_id, 1);
+        {
+            std::string batch_err;
+            if (!batch_ext_set_tokens(batch.get(), &new_token_id, 1, n_past, batch_err)) {
+                owner_->clear_active_request();
+                SetError(batch_err);
+                return;
+            }
+            ++n_past;
+        }
         ++n_decoded;
 
         if (p_.n_predict > 0 && n_decoded >= p_.n_predict) {

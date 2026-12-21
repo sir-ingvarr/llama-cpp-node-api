@@ -9,6 +9,114 @@ history lives in the git log.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-21
+
+API reference for this release:
+[docs/v0.17/guide.md](https://github.com/sir-ingvarr/llama-cpp-node-api/blob/main/docs/v0.17/guide.md).
+Code changes needed when upgrading from 0.16:
+[UPGRADING.md](https://github.com/sir-ingvarr/llama-cpp-node-api/blob/main/UPGRADING.md#016x--0170).
+
+### Changed
+
+- llama.cpp submodule updated from b11541 (`f2918ca`) to b13559 (`6a72ead`).
+  That is about 2,000 upstream commits and spans upstream's v1.0, v1.1 and v1.2
+  releases. Upstream fixes you get with this update:
+  - an integer overflow in the grammar parser (#32551);
+  - a recursion-depth limit for grammars, against stack overflow (#29755);
+  - a crash in the JSON-schema grammar builder on invalid
+    `minItems`/`maxItems` (#29497);
+  - an int32 overflow in detokenized length (#33802);
+  - validation of `pooling_type` read from GGUF metadata (#35171).
+
+  New model architectures and quant formats load without wrapper changes.
+  Session-state files written by 0.16.0 still load (the session format
+  version is unchanged). This is not guaranteed across releases; see
+  `saveState()`.
+- Native decoding now uses llama.cpp's extended batch API
+  (`llama_batch_ext` + `llama_process`) in place of `llama_batch` /
+  `llama_decode`, which upstream deprecated. Multi-turn context
+  accumulation, `loadState()` continuation and embeddings produce the same
+  output as 0.16.0 (verified token for token and vector for vector). The
+  only visible difference is in internal decode-failure messages:
+  `llama_decode failed, ret=N` is now `llama_process failed, ret=N`, and
+  `llama_decode failed in embedding mode` is now
+  `llama_process failed in embedding mode`.
+- `chat()` / `parseChatResponse()` hand the parser token IDs as well as
+  text. Upstream parsers became token-aware (#29307), so without this,
+  tool calls written with special tokens (e.g. Gemma 4's `<|tool_call>`,
+  Qwen 3.5) came back as plain `content` with an empty `toolCalls`. The
+  generated text is re-tokenized, as llama-server does. Tool-call grammars
+  for many templates are now eager and token-based rather than lazy with
+  trigger patterns, so `applyChatTemplateJinja()` may return
+  `grammarLazy: false` and no `grammarTriggerPatterns` where 0.16 returned
+  lazy triggers. Forward the fields as before (plus `grammarPrefill`) and
+  it works.
+
+### Added
+
+- **`quantize(…, { signal })`.** An `AbortSignal` now cancels a running
+  conversion. llama.cpp stops at the next tensor; if it had already started
+  writing, the truncated output file is deleted before the Promise rejects
+  with `signal.reason` (or an `AbortError`). A pre-existing file at
+  `outputPath` is never touched when the abort lands before writing starts. An env teardown (Electron reload, worker exit) also
+  interrupts a running quantize, so shutdown no longer has to wait for a
+  multi-GB conversion to finish.
+- **`PTQ1_0` quantization ftype** (1.75 bpw ternarization, new upstream).
+- **`generate({ grammarPrefill })`.** This is text already at the end of the
+  prompt that an eager grammar must consume before sampling starts. See the fix
+  below. `chat()` sets it automatically.
+
+### Fixed
+
+- **`chat({ jsonSchema })` and eager tool-call grammars no longer repeat the
+  assistant header.** Chat-template grammars from `applyChatTemplateJinja()`
+  begin with the template's generation prompt (e.g.
+  `<|im_start|>assistant\n` on Qwen/ChatML), which is already in the prompt.
+  Upstream advances such grammars past it, and the wrapper did not, so the
+  model was forced to emit the header a second time. That polluted `raw`
+  output and could break JSON parsing. `chat()` now forwards
+  `generationPrompt` as `grammarPrefill`. If you forward `rendered.grammar`
+  to `generate()` yourself, pass `grammarPrefill: rendered.generationPrompt`.
+- **`reasoningContent` is filled in, and the thinking block no longer stays
+  in `content`.** The wrapper never asked llama.cpp to extract reasoning, so
+  `chat()` / `parseChatResponse()` always returned `reasoningContent: ''` and
+  left `<think>…</think>` (or Gemma's `<|channel>thought…<channel|>`) inside
+  `content`, including an empty block with `enableThinking: false`. `content`
+  is now the answer only and `reasoningContent` the thinking text without
+  tags. This changes what `content` holds on thinking models: code that
+  stripped the block itself should read the two fields instead. `raw` is
+  unchanged.
+- **`process.exit()` with an undisposed model no longer aborts on macOS.**
+  `process.exit()` skips N-API cleanup, so Metal's static destructors found
+  the model's buffers still allocated and aborted the process (SIGABRT, exit
+  status 134 instead of the requested code), also in the middle of a
+  generation. The package now disposes live models from a
+  `process.on('exit')` listener. On env teardown (Electron reload, worker
+  exit) undisposed models are also freed before the backend, not after it.
+- **An invalid grammar no longer crashes the process.** A GBNF string that
+  fails to parse (e.g. `root ::= [` or an undefined rule) used to abort
+  Node. It now rejects with `failed to parse grammar` and the model stays
+  usable.
+- **`generate()` on a model loaded with `embeddings: true` and a pooling
+  type other than `'none'` keeps working.** This llama.cpp skips the LM head
+  for pooled-embedding contexts (upstream #30445), which would have turned
+  every such `generate()` into a native assertion failure. The wrapper now
+  turns embeddings off for the duration of a generation, as llama-server
+  does. `embed()` results are unchanged.
+
+### Notes
+
+- `drySequenceBreakers`: llama.cpp now uses at most 64 distinct breakers
+  and ignores the rest with a warning (init cost is O(breakers × vocab)).
+- Verified on macOS ARM64 (Metal): the unit suite, the functional suite
+  with Qwen2.5-1.5B-Instruct Q6_K, Qwen3.5-9B Q4_K_M and Gemma-4-12B, and
+  all four smoke scripts. Throughput matches 0.16.0 (prefill ~2,550 tok/s, generation
+  ~148 vs ~145 tok/s). The backend-DL layout builds and loads a model on
+  macOS; Linux, Windows and Vulkan get their first test in the prebuild CI
+  matrix.
+
+## [0.16.0] - 2026-10-11
+
 ### Changed
 
 - llama.cpp submodule updated to b11541 (`f2918ca`). Highlights inherited
