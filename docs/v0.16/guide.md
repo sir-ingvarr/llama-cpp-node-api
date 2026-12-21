@@ -1,5 +1,7 @@
 # llama-node — Developer Guide
 
+> **Frozen snapshot for 0.16.x** (llama.cpp b11541), kept as it shipped. Newer versions: see [`docs/README.md`](../README.md).
+
 ## Table of Contents
 
 1. [Preparation & Build](#1-preparation--build)

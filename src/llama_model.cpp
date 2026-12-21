@@ -7,6 +7,8 @@
 #include "chat.h"  // libcommon: common_chat_templates_free
 
 #include <algorithm>
+#include <mutex>
+#include <unordered_set>
 #include <cstdlib>
 #include <string>
 #include <utility>
@@ -51,6 +53,11 @@ Napi::Object LlamaModel::Init(Napi::Env env, Napi::Object exports) {
 
 // ---------------------------------------------------------------------------
 // Constructor
+// Instances that still own a llama model/context, across all envs (each env
+// has its own JS thread, hence the mutex). See ReleaseAllForShutdown.
+static std::mutex                        g_live_mu;
+static std::unordered_set<LlamaModel *>  g_live;
+
 // ---------------------------------------------------------------------------
 
 LlamaModel::LlamaModel(const Napi::CallbackInfo & info)
@@ -65,6 +72,10 @@ LlamaModel::LlamaModel(const Napi::CallbackInfo & info)
     }
 
     state_ = env.GetInstanceData<AddonState>();
+    {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        g_live.insert(this);
+    }
 
     Napi::Object opts = (info.Length() >= 2 && info[1].IsObject())
         ? info[1].As<Napi::Object>()
@@ -172,16 +183,25 @@ LlamaModel::~LlamaModel() {
     if (!disposed_) {
         CancelAll();
         std::lock_guard<std::mutex> lock(ctx_mutex_);
-        if (ctx_) {
-            llama_free(ctx_);
-            ctx_ = nullptr;
-        }
-        if (model_) {
-            llama_model_free(model_);
-            model_ = nullptr;
-        }
-        vocab_ = nullptr;
+        ReleaseResourcesLocked();
     }
+}
+
+void LlamaModel::ReleaseResourcesLocked() {
+    disposed_ = true;
+    {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        g_live.erase(this);
+    }
+    if (ctx_) {
+        llama_free(ctx_);
+        ctx_ = nullptr;
+    }
+    if (model_) {
+        llama_model_free(model_);
+        model_ = nullptr;
+    }
+    vocab_ = nullptr;
     if (chat_templates_) {
         common_chat_templates_free(chat_templates_);
         chat_templates_ = nullptr;
@@ -192,16 +212,33 @@ LlamaModel::~LlamaModel() {
     }
 }
 
+void LlamaModel::ReleaseAllForShutdown(AddonState * state) {
+    std::vector<LlamaModel *> live;
+    {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        for (LlamaModel * m : g_live) {
+            if (m->state_ == state) live.push_back(m);
+        }
+    }
+    for (LlamaModel * m : live) {
+        m->CancelAll();
+        std::unique_lock<std::mutex> lock(m->ctx_mutex_, std::try_to_lock);
+        if (lock.owns_lock()) {
+            m->ReleaseResourcesLocked();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// AbortCallback — invoked from inside llama_decode on the worker thread.
+// AbortCallback — invoked from inside llama_process on the worker thread.
 // Reads the active request's cancel flag. Only the worker holding ctx_mutex_
-// writes active_request_, and llama_decode runs on that same thread, so no
+// writes active_request_, and llama_process runs on that same thread, so no
 // additional synchronisation is required here.
 // ---------------------------------------------------------------------------
 
 bool LlamaModel::AbortCallback(void * data) {
     auto * self = static_cast<LlamaModel *>(data);
-    // Short-circuit on env shutdown so llama_decode returns promptly during
+    // Short-circuit on env shutdown so llama_process returns promptly during
     // teardown rather than running to the next token boundary.
     if (self->state_ && self->state_->shutting_down.load(std::memory_order_acquire)) {
         return true;
@@ -458,6 +495,7 @@ Napi::Value LlamaModel::Generate(const Napi::CallbackInfo & info) {
     get_str_array("reasoningBudgetEndTags", gp.reasoning_budget_end_tags);
     get_str("reasoningBudgetMessage",  gp.reasoning_budget_message);
     get_str("reasoningBudgetPrefill",  gp.reasoning_budget_prefill);
+    get_str("grammarPrefill",          gp.grammar_prefill);
 
     // Context setup (possibly involving llama_free / llama_init_from_model)
     // is done by the worker under ctx_mutex_ — never on the JS main thread,
@@ -571,26 +609,7 @@ void LlamaModel::Dispose(const Napi::CallbackInfo & /*info*/) {
 
     // Wait for the currently running worker (if any) to release the ctx.
     std::lock_guard<std::mutex> lock(ctx_mutex_);
-
-    disposed_ = true;
-
-    if (ctx_) {
-        llama_free(ctx_);
-        ctx_ = nullptr;
-    }
-    if (model_) {
-        llama_model_free(model_);
-        model_ = nullptr;
-    }
-    vocab_ = nullptr;
-    if (chat_templates_) {
-        common_chat_templates_free(chat_templates_);
-        chat_templates_ = nullptr;
-    }
-    if (parser_cache_) {
-        FreeParserCache(parser_cache_);
-        parser_cache_ = nullptr;
-    }
+    ReleaseResourcesLocked();
 }
 
 // ---------------------------------------------------------------------------

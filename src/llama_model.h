@@ -85,8 +85,8 @@ private:
     // grammar + triggers + parser format name. Auto-falls back to the legacy
     // named-template path when the embedded template is an alias string.
     //
-    // ParseChatResponse round-trips the opaque `parser` blob (from
-    // common_peg_arena::save()) and extracts { content, reasoning, toolCalls }.
+    // ParseChatResponse resolves the opaque `parser` handle against the
+    // per-model ParserCache and extracts { content, reasoning, toolCalls }.
     Napi::Value ApplyChatTemplateJinja(const Napi::CallbackInfo & info);
     Napi::Value ParseChatResponse(const Napi::CallbackInfo & info);
     Napi::Value Tokenize(const Napi::CallbackInfo & info);
@@ -135,7 +135,7 @@ private:
 
     // The request currently holding ctx_mutex_ and decoding. Only touched
     // by the worker thread under ctx_mutex_, and by AbortCallback which is
-    // invoked from llama_decode on that same thread — no external race.
+    // invoked from llama_process on that same thread — no external race.
     std::shared_ptr<RequestState>                                active_request_;
 
     // Lazily initialised on first ApplyChatTemplateJinja call and reused for
@@ -147,4 +147,16 @@ private:
     ParserCache * parser_cache_ = nullptr;
 
     bool disposed_ = false;
+
+    // Frees ctx/model/templates/parser cache and drops the instance from
+    // the live-instance registry. Idempotent. Caller holds ctx_mutex_.
+    void ReleaseResourcesLocked();
+
+public:
+    // Env cleanup hook only (JS thread, after the workers have drained):
+    // free the native resources of every instance of that env that JS never
+    // disposed, so the backend is not freed underneath live models. An
+    // instance whose worker still holds ctx_mutex_ is skipped.
+    static void ReleaseAllForShutdown(AddonState * state);
+private:
 };

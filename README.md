@@ -3,7 +3,7 @@
 [![Build](https://github.com/sir-ingvarr/llama-cpp-node-api/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/sir-ingvarr/llama-cpp-node-api/actions/workflows/build.yml)
 [![Tests](https://github.com/sir-ingvarr/llama-cpp-node-api/actions/workflows/tests.yml/badge.svg)](https://github.com/sir-ingvarr/llama-cpp-node-api/actions/workflows/tests.yml)
 
-[Changelog](CHANGELOG.md) · [Releases](https://github.com/sir-ingvarr/llama-cpp-node-api/releases)
+[Docs (v0.17)](docs/v0.17/guide.md) · [All doc versions](docs/README.md) · [Changelog](CHANGELOG.md) · [Upgrading](UPGRADING.md) · [Releases](https://github.com/sir-ingvarr/llama-cpp-node-api/releases)
 
 <p align="center">
   <img src="assets/logo.png" alt="llama-cpp-node-api logo" width="200" />
@@ -162,6 +162,11 @@ Concurrent calls on the same model are allowed — they queue internally and exe
 | `topLogprobs` | `0` | Include top-K alternative tokens with logprobs per step. Setting `> 0` implies `logprobs: true`. |
 | `seed` | non-deterministic | Seed for the stochastic sampler. Pin to make generation reproducible for a given prompt + sampler config. |
 | `logitBias` | `{}` | Per-token logit bias `{ tokenId: bias }`, applied additively before grammar. Use `model.tokenize()` to find token IDs. |
+| `grammarPrefill` | — | Text already at the end of the prompt that an eager grammar must consume first. When forwarding `applyChatTemplateJinja().grammar` yourself, pass its `generationPrompt` here (`chat()` does it for you). |
+
+More sampler options (DRY, XTC, typical-p, top-n-σ, mirostat, dynatemp,
+adaptive-p), lazy grammars and the reasoning budget are covered in the
+[full guide](docs/v0.17/guide.md#3-generate).
 
 #### Cancelling generations
 
@@ -305,6 +310,7 @@ await quantize('/models/model-f16.gguf',
 | `pure` | `false` | Quantize every tensor to the default type (no per-tensor overrides). |
 | `keepSplit` | `false` | Preserve the input's shard count. |
 | `dryRun` | `false` | Compute and report final size without writing the output. |
+| `signal` | — | `AbortSignal` that cancels the conversion at the next tensor. The truncated output is deleted (single-file output), then the Promise rejects with `signal.reason` / `AbortError`. |
 
 Note: this wraps `llama_model_quantize` (C API). Converting from safetensors / Hugging Face formats to GGUF is not included — that path lives in llama.cpp's `convert_hf_to_gguf.py` and requires a Python environment with `torch`, `safetensors`, etc.
 
